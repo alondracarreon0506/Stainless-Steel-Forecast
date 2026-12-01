@@ -1,5 +1,7 @@
-streamlit
+streamlit>=1.67
 pandas
 numpy
 openpyxl
 prophet
+plotly
+requests
