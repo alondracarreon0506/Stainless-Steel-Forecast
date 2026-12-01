@@ -17,7 +17,7 @@ logging.getLogger("prophet").setLevel(logging.WARNING)
 DATA = Path(__file__).parent / "data"        # the data folder that sits next to this file
 
 
-# ============================================================ LOAD THE DATA
+# LOAD THE DATA
 FRED_IDS = {"ppi": "WPU10170674", "nickel": "PNICKUSDM", "cpi": "CPIAUCSL"}   # FRED series codes
 
 
@@ -25,23 +25,23 @@ def fetch_fred(series_id):
     # Download one series from FRED as a 2-column table (date, value). Public CSV link, no key needed.
     url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
     r = requests.get(url, timeout=15)
-    r.raise_for_status()                                                   # error if FRED answers with a failure
+    r.raise_for_status()      # error if FRED answers with a failure
     df = pd.read_csv(io.StringIO(r.text))
     df.columns = ["ds", "value"]
     df["ds"] = pd.to_datetime(df["ds"])
-    df["value"] = pd.to_numeric(df["value"], errors="coerce")              # FRED writes "." for a missing month
+    df["value"] = pd.to_numeric(df["value"], errors="coerce")    # FRED writes "." for a missing month
     return df
 
 
-@st.cache_data(ttl=6 * 3600)                  # remembers the result for 6 hours, then asks FRED again
+@st.cache_data(ttl=6 * 3600)      # remembers the result for 6 hours, then asks FRED again
 def load_data():
-    # PPI pipe/tube: one row per month
+    # PPI pipe
     ppi = pd.read_csv(DATA / "ppi_stainless_steel.csv")
     ppi.columns = ["ds", "ppi"]
     ppi["ds"] = pd.to_datetime(ppi["ds"])
     ppi = ppi.sort_values("ds").reset_index(drop=True)
 
-    # Nickel price, one row per month
+    # Nickel price
     nickel = pd.read_csv(DATA / "nickel_price.csv")
     nickel.columns = ["ds", "nickel"]
     nickel["ds"] = pd.to_datetime(nickel["ds"])
@@ -58,8 +58,8 @@ def load_data():
         try:
             live = fetch_fred(FRED_IDS[name]).rename(columns={"value": name})
             if name == "ppi":
-                live = live.dropna()                                       # a PPI month without value is not usable
-            if len(live) < len(tables[name]) * 0.9:                        # sanity check: a much shorter series means something went wrong
+                live = live.dropna()                  #drop months with no value
+            if len(live) < len(tables[name]) * 0.9:     # sanity check:shorter series means something went wrong
                 raise ValueError("series too short")
             tables[name] = live.sort_values("ds").reset_index(drop=True)
             sources[name] = "FRED (live)"
@@ -70,7 +70,7 @@ def load_data():
     # Tariff events (Section 232)
     events = pd.read_csv(DATA / "tarrif_steel.csv")
 
-    # Houston imports: add up value and kilos per month, then price per kg
+    # Houston imports
     imports = pd.read_excel(DATA / "IMPORTS.xlsx", sheet_name="Query Results")
     clean = imports[imports["HTS Number"].astype(str).str.isdigit()].copy()
     clean["ds"] = pd.to_datetime(dict(year=clean["Year"].astype(int), month=clean["Month"].astype(int), day=1))
@@ -83,26 +83,30 @@ def load_data():
     return ppi, nickel, cpi, events, houston, sources
 
 
-# ============================================================ PREPARE THE MODEL TABLES
+#  PREPARE THE MODEL TABLES
 def prepare_tables(ppi, nickel, events):
     # Nickel: monthly % change, and the same change 2 and 3 months later
     n = nickel.set_index("ds").sort_index()
-    last_month = max(n.index.max(), ppi["ds"].max())                   # covers a month nickel or PPI is missing
+    last_month = max(n.index.max(), ppi["ds"].max())  # covers until the last month of either set
     n = n.reindex(pd.date_range(n.index.min(), last_month, freq="MS"))
-    n["nickel_chg"] = n["nickel"].pct_change(fill_method=None) * 100    # a missing month stays blank (no fake 0)
+    n["nickel_chg"] = n["nickel"].pct_change(fill_method=None) * 100    # a missing month stays blank 
     n["nickel_chg_lag2"] = n["nickel_chg"].shift(2)
     n["nickel_chg_lag3"] = n["nickel_chg"].shift(3)
 
-    # Tariff events: month of each announcement, and which ones are "main"
+    # Tariff events: month of each announcement
     ev = events.copy()
     ev["t"] = pd.to_datetime(ev["announcement_date"]).dt.to_period("M").dt.to_timestamp()
+
+    #IMPORTANT!!!! FOR MAIN EVENTS
     # "Main" event = who_is_affected starts with "All". An event written differently (e.g. "Every country") is MISSED.
     ev["is_main"] = ev["who_is_affected"].str.startswith("All", na=False)
     main_events = ev.loc[ev["is_main"], "t"]
+
+    #uses a 3 month window to see ppi impact after tarrif
     starts = main_events.values                                         # first month of each tariff window
     ends = (main_events + pd.DateOffset(months=3)).values               # last month of each window
 
-    # d2 = what Prophet learns from: PPI % change + nickel lags + tariff window (1/0)
+    # d2 = Prophet will train from: PPI % change + nickel lags + tariff window (1/0)
     d2 = ppi.copy()
     d2["y"] = d2["ppi"].pct_change() * 100
     d2["nickel_chg_lag2"] = d2["ds"].map(n["nickel_chg_lag2"])
@@ -111,7 +115,7 @@ def prepare_tables(ppi, nickel, events):
 
     return d2, n, ev, main_events, starts, ends
 
-
+#PROPHET MODEL!!!
 @st.cache_resource                            # train once, keep the trained models in memory
 def train_models(train_table):
     def fit_model(lag_col):
@@ -126,7 +130,7 @@ def train_models(train_table):
 
 def backtest(d2, model, lag_col, h):
     # What the model would have predicted h months earlier, for every month
-    inputs = d2[["ds", lag_col, "tariff_window"]].fillna({lag_col: 0})
+    inputs = d2[["ds", lag_col, "tariff_window"]].fillna({lag_col: 0}) #cols needed by prophet
     yhat = model.predict(inputs)["yhat"].values
     growth = pd.Series(1 + yhat / 100, index=d2.index).rolling(h).apply(np.prod, raw=True)   # chain the h monthly changes
     return d2["ppi"].shift(h) * growth
@@ -138,8 +142,11 @@ def forecast_3m(d2, n, m_lag2, m_lag3, starts, ends, tariff_on=None):
     f = pd.DataFrame({"ds": months})
     f["nickel_chg_lag2"] = n["nickel_chg"].reindex(f["ds"] - pd.DateOffset(months=2)).values
     f["nickel_chg_lag3"] = n["nickel_chg"].reindex(f["ds"] - pd.DateOffset(months=3)).values
+    #on/off table for tarrif 3 months window events
     f["tariff_window"] = ((f["ds"].values[:, None] >= starts) & (f["ds"].values[:, None] <= ends)).any(axis=1).astype(float) if tariff_on is None else float(tariff_on)
 
+    
+    #choosing the model to use, if nickel lag 2 or 3, depending the month in which we are.
     ok2 = f["nickel_chg_lag2"].notna()
     ok3 = f["nickel_chg_lag3"].notna()
     f["yhat2"] = m_lag2.predict(f.fillna({"nickel_chg_lag2": 0}))["yhat"]
@@ -147,22 +154,26 @@ def forecast_3m(d2, n, m_lag2, m_lag3, starts, ends, tariff_on=None):
     f["pct_change"] = np.select([ok2, ok3], [f["yhat2"], f["yhat3"]], default=np.nan)
     f["model"] = np.select([ok2, ok3], ["nickel lag 2", "nickel lag 3"], default="no nickel yet")
 
+    #converts %changes to actual ppi values
     f["forecast_ppi"] = last["ppi"] * (1 + f["pct_change"] / 100).cumprod()
+
+    #regime division (low, med, high)
     f["regime"] = pd.cut(f["forecast_ppi"], [-np.inf, 100, 150, np.inf], labels=["Low", "Medium", "High"], right=False)
     f["near_boundary"] = (f["forecast_ppi"] - 100).abs().lt(4) | (f["forecast_ppi"] - 150).abs().lt(4)
     f["month"] = f["ds"].dt.strftime("%Y-%m")
     return f[["ds", "month", "model", "pct_change", "forecast_ppi", "regime", "near_boundary", "tariff_window"]].round({"pct_change": 2, "forecast_ppi": 2})
 
 
-# ============================================================ HOUSTON PRICE RANGES (in today's dollars)
+# HOUSTON PRICE RANGES, in PRESENT! value
 def price_ranges(df, by):
     g = df.groupby(by, observed=True)["price_today"]
     return pd.DataFrame({"months": g.size(), "cheap_below": g.quantile(0.25), "typical": g.median(), "expensive_above": g.quantile(0.75)})
 
-
+#use of cpi to convert to present value
+#3 dolars 10 years ago is not the same as 3 dollars today!
 def prepare_prices(d2, houston, cpi):
-    cpi_m = cpi.set_index("ds")["cpi"].sort_index().interpolate()      # a blank CPI month (Oct 2025) is filled between its neighbours
-    latest_cpi = cpi_m.dropna().iloc[-1]                               # CPI of the latest month = "today's dollars"
+    cpi_m = cpi.set_index("ds")["cpi"].sort_index().interpolate() # a blank CPI month (Oct 2025) is filled between its neighbours
+    latest_cpi = cpi_m.dropna().iloc[-1]    # CPI of the latest month = today's dollars
     latest_cpi_month = cpi_m.dropna().index[-1]
 
     reg = d2[["ds", "ppi"]].merge(houston[["unit_price"]], left_on="ds", right_index=True, how="inner")
@@ -179,7 +190,7 @@ def prepare_prices(d2, houston, cpi):
     return reg, price_table, latest_cpi, latest_cpi_month
 
 
-# ============================================================ TABLE FOR ONE TARIFF SCENARIO
+# TABLE FOR ONE TARIFF SCENARIO
 def money(s):
     return s.map(lambda v: "—" if pd.isna(v) else f"${v:.2f}")
 
@@ -219,7 +230,7 @@ def scenario_table(fc, price_table, quote):
 # ============================================================ THE PAGE
 st.title("Stainless steel price outlook: Houston")
 st.caption("A historical benchmark for procurement: it forecasts the stainless steel pipe/tube PPI, "
-           "then shows what Houston paid per kg in past months with the same PPI level. It is not a forecast of Houston prices.")
+           "then shows what Houston paid per kg in past months with the same PPI level.")
 
 ppi, nickel, cpi, events, houston, sources = load_data()
 d2, n, ev, main_events, starts, ends = prepare_tables(ppi, nickel, events)
@@ -233,7 +244,8 @@ fc_default = forecast_3m(d2, n, m_lag2, m_lag3, starts, ends)
 fc_on = forecast_3m(d2, n, m_lag2, m_lag3, starts, ends, tariff_on=True)
 fc_off = forecast_3m(d2, n, m_lag2, m_lag3, starts, ends, tariff_on=False)
 
-# ------------------------------------------------------------ 1. PPI dashboard
+#section 1
+# PPI dashboard
 st.header("1. PPI outlook")
 horizon = st.radio("Forecast horizon", [2, 3], format_func=lambda h: f"{h} months ahead", horizontal=True)
 
@@ -262,9 +274,9 @@ st.plotly_chart(fig1, width="stretch")
 st.caption(f"The dashed blue line shows what the model would have predicted {horizon} months earlier, on the last "
            f"{int(is_test.sum())} months (it was trained on the earlier months only). Average error there: {mae:.2f} PPI points. "
            f"The red line is the new forecast from the last real PPI ({d2['ppi'].iloc[-1]:.1f}, {d2['ds'].iloc[-1]:%b %Y}). "
-           f"Between 100 and 150 the market is Medium.")
+           f"Between 100 and 150 the market is Medium regime, under 100 is Low and above 150 is High.")
 
-# ------------------------------------------------------------ 2. Scenario tables
+# Scenario tables
 st.header("2. Next 3 months under three tariff scenarios")
 tables_area = st.container()
 quote_area = st.container()
@@ -293,7 +305,7 @@ st.caption(f"Prices are Houston import prices (customs value per kg) from past m
            f"For High, the 'since 2024' rows use only {int(price_table.loc['High 2024-2026', 'months'])} months, so treat them as a hint. "
            f"Tariff ON adds about +0.7 to +1.1 percentage points of PPI change per month, a historical average from only 3 events.")
 
-# ------------------------------------------------------------ 3. PPI and nickel history with tariff events
+# PPI and nickel history with tariff events
 st.header("3. PPI and nickel history, with tariff events")
 nick = n.loc[n.index >= d2["ds"].min(), "nickel"]
 top = d2["ppi"].max() * 1.08
@@ -314,9 +326,9 @@ fig3.update_yaxes(title_text="PPI (Dec 2010 = 100)", range=[d2["ppi"].min() * 0.
 fig3.update_yaxes(title_text="Nickel ($/ton)", showgrid=False, tickformat=",", tickmode="auto", secondary_y=True)
 st.plotly_chart(fig3, width="stretch")
 st.caption("Bold red lines and diamonds are the 3 main events used by the model (Mar 2018, Feb 2025, Jun 2025). "
-           "Faint lines are the other, country-specific events. Hover over a diamond to read the event.")
+           "Faint lines are the other, country-specific events.")
 
-# ------------------------------------------------------------ 4. Houston import prices by PPI regime
+# Houston import prices by PPI regime
 st.header("4. Houston import prices and the PPI regime they belong to")
 dollars = st.radio("Prices shown in", ["Today's dollars", "Original dollars"], horizontal=True)
 price_col = "price_today" if dollars == "Today's dollars" else "unit_price"
@@ -343,7 +355,6 @@ fig4.add_trace(go.Scatter(x=[None], y=[None], mode="markers", marker=dict(size=1
 fig4.update_yaxes(title_text="PPI", row=1, col=1)
 fig4.update_yaxes(title_text="$/kg", row=2, col=1)
 st.plotly_chart(fig4, width="stretch")
-st.caption("Each shaded stretch is a period when the PPI was Low, Medium or High. These are the months behind the price ranges in section 2.")
 
 with st.expander("Data check"):
     st.write("Data sources: " + "; ".join(f"{k} = {v}" for k, v in sources.items()))
